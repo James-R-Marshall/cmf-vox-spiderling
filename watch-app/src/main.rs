@@ -1,10 +1,8 @@
-//! Vox (`vox.wp2app`) — Push-to-Talk Wrist Voice Agent for CMF Watch Pro 2.
+//! Vox (`vox.wp2app` v2) — Push-to-Talk Wrist Voice Agent for CMF Watch Pro 2.
 //!
-//! Captures 8 kHz AGC-leveled speech via `cmf_wp2_app::mic::Voice`, encodes 30 ms IMA ADPCM
-//! blocks (`4 KB/s`), streams them over BLE Channel Key `K` to the Android companion app
-//! (which relays over Tailscale to the Home PC AI server or falls back to on-phone AI),
-//! displays Crown-scrollable `Inter Medium 20px` answers, and optionally speaks responses
-//! through the watch's built-in speaker (`Api::audio_open(8)`).
+//! Direct zero-warmup 16 kHz stereo/mono hardware mic reader -> 8 kHz AGC -> PSRAM-buffered
+//! 30 ms IMA ADPCM blocks (`4 KB/s`), streamed reliably over BLE Channel Key `K` to the
+//! Android companion app -> Tailscale `AI_spider_mommy` (`cmf-vox-spiderling`).
 #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
@@ -22,7 +20,6 @@ mod device {
     };
     use crate::ui::render;
     use cmf_wp2_app::adpcm::{self, State as AdpcmState};
-    use cmf_wp2_app::mic::Voice;
     use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, STORE_MAX, TOUCH_DOWN};
     use cmf_wp2_ui::Surface;
     use cmf_wp2_ui::haptic::{DONE, DOUBLE, Motor, TICK};
@@ -31,14 +28,102 @@ mod device {
     cmf_wp2_app::app_icon!();
 
     const IDLE_FRAME_MS: u32 = 120;
-    const ACTIVE_FRAME_MS: u32 = 25;
+    const ACTIVE_FRAME_MS: u32 = 20;
+    const MAX_BUFFERED_BLOCKS: usize = 320; // ~9.6s full PSRAM ring (39.3 KB in .bss -> total pkg ~98 KB <= 128 KB)
 
-    // Large buffers live in `.bss` (`static mut`), never on the 8 KiB watch thread stack,
-    // and inside the app block so `audio_write` accepts `&PCM_OUT`.
     static mut STATE: VoxState = VoxState::new();
     static mut SAVE_BUF: [u8; 2048] = [0; 2048];
+    static mut RAW_MIC: [u8; 512] = [0; 512];
     static mut MIC_ACCUM: [i16; ADPCM_SAMPLES] = [0; ADPCM_SAMPLES];
+    static mut REC_BLOCKS: [[u8; ADPCM_BLOCK_LEN]; MAX_BUFFERED_BLOCKS] =
+        [[0; ADPCM_BLOCK_LEN]; MAX_BUFFERED_BLOCKS];
     static mut PCM_OUT: [u8; ADPCM_SAMPLES * 2] = [0; ADPCM_SAMPLES * 2];
+
+    struct DirectMic {
+        opened_ms: u32,
+        raw_bytes: u32,
+        channels: u8, // defaults to 2 (physical Watch Pro 2 stereo DMA), switches to 1 if <44 KB/s (QEMU)
+        frame_idx: u32,
+        half_pair: Option<i32>,
+        env: i32,
+        gain_q8: i32,
+    }
+
+    impl DirectMic {
+        fn new(now_ms: u32) -> Self {
+            Self {
+                opened_ms: now_ms,
+                raw_bytes: 0,
+                channels: 2,
+                frame_idx: 0,
+                half_pair: None,
+                env: 0,
+                gain_q8: 10 * 256,
+            }
+        }
+
+        fn agc(&mut self, sample: i32) -> i16 {
+            let a = sample.abs();
+            if a > self.env {
+                self.env = a;
+            } else {
+                self.env = (self.env - ((self.env >> 10) + 1)).max(0);
+            }
+            let target_gain = if self.env < 80 {
+                11 * 256
+            } else {
+                (22_000 * 256 / self.env).clamp(256, 12 * 256)
+            };
+            if target_gain < self.gain_q8 {
+                self.gain_q8 = target_gain;
+            } else {
+                self.gain_q8 = (self.gain_q8 + ((target_gain - self.gain_q8) >> 8).max(1)).min(target_gain);
+            }
+            ((sample * self.gain_q8) >> 8).clamp(-32767, 32767) as i16
+        }
+
+        /// Reads all available PCM from `api.mic_read` immediately (zero warmup drop!) and emits 8 kHz samples.
+        fn poll(&mut self, api: &Api, mut on_sample_8k: impl FnMut(i16)) -> i32 {
+            let raw = unsafe { &mut *&raw mut RAW_MIC };
+            let mut peak: i32 = 0;
+            loop {
+                let n = api.mic_read(raw);
+                if n <= 0 {
+                    break;
+                }
+                self.raw_bytes = self.raw_bytes.wrapping_add(n as u32);
+                let elapsed = api.now().wrapping_sub(self.opened_ms);
+                if (300..=1200).contains(&elapsed) && self.raw_bytes > 2048 {
+                    let bps = (self.raw_bytes as u64 * 1000) / u64::from(elapsed.max(1));
+                    self.channels = if bps > 44_000 { 2 } else { 1 };
+                }
+
+                for s_bytes in raw[..(n as usize & !1)].chunks_exact(2) {
+                    let ch = (self.frame_idx % u32::from(self.channels)) as u8;
+                    self.frame_idx = self.frame_idx.wrapping_add(1);
+                    if ch != 0 {
+                        continue;
+                    }
+                    let v = i32::from(i16::from_le_bytes([s_bytes[0], s_bytes[1]]));
+                    match self.half_pair.take() {
+                        None => self.half_pair = Some(v),
+                        Some(prev) => {
+                            let out = self.agc((prev + v) / 2);
+                            let ao = i32::from(out).abs();
+                            if ao > peak {
+                                peak = ao;
+                            }
+                            on_sample_8k(out);
+                        }
+                    }
+                }
+                if (n as usize) < raw.len() {
+                    break;
+                }
+            }
+            peak
+        }
+    }
 
     struct ApiSurface<'a>(&'a Api);
 
@@ -67,25 +152,53 @@ mod device {
         }
     }
 
-    fn send_packet(api: &Api, pkt: &[u8]) -> bool {
+    fn send_reliable(api: &Api, pkt: &[u8], retries: usize) -> bool {
         let mut rc = api.send(pkt);
-        for _ in 0..15 {
+        for _ in 0..retries {
             if rc != -11 {
                 break;
             }
-            let _ = api.event(4);
+            let _ = api.event(6);
             rc = api.send(pkt);
         }
         rc == 0
+    }
+
+    fn flush_pending_blocks(
+        api: &Api,
+        st: &mut VoxState,
+        captured_count: usize,
+        flushed_idx: &mut usize,
+        blocking: bool,
+    ) {
+        let ring = unsafe { &*&raw const REC_BLOCKS };
+        while *flushed_idx < captured_count {
+            let mut pkt = [0u8; 4 + ADPCM_BLOCK_LEN];
+            pkt[0..3].copy_from_slice(b"V1A");
+            pkt[3] = (*flushed_idx & 0xFF) as u8;
+            pkt[4..].copy_from_slice(&ring[*flushed_idx]);
+
+            let rc = api.send(&pkt);
+            if rc == 0 {
+                *flushed_idx += 1;
+            } else if rc == -11 && blocking {
+                if !send_reliable(api, &pkt, 40) {
+                    break;
+                }
+                *flushed_idx += 1;
+            } else {
+                break;
+            }
+        }
+        st.sent_blocks = captured_count as u16;
     }
 
     fn scale_pcm_in_place(pcm_bytes: &mut [u8], vol_pct: u8) {
         if vol_pct >= 98 {
             return;
         }
-        // Quadratic curve per speaker-tuning.md so Crown/volume steps sound linear
         let v = i32::from(vol_pct);
-        let q = (v * v) / 100; // 0..100
+        let q = (v * v) / 100;
         for ch in pcm_bytes.chunks_exact_mut(2) {
             let s = i32::from(i16::from_le_bytes([ch[0], ch[1]]));
             let scaled = ((s * q) / 100).clamp(-32768, 32767) as i16;
@@ -95,15 +208,24 @@ mod device {
         }
     }
 
-    fn stop_recording(api: &Api, st: &mut VoxState, voice: &mut Option<Voice>, send_end: bool) {
-        if voice.take().is_some() {
-            Voice::stop(api);
+    fn finish_recording(
+        api: &Api,
+        st: &mut VoxState,
+        mic: &mut Option<DirectMic>,
+        captured_count: usize,
+        flushed_idx: &mut usize,
+        send_end: bool,
+    ) {
+        if mic.take().is_some() {
+            let _ = api.mic_close();
         }
         st.mic_level = 0;
         if send_end {
-            let b = st.sent_blocks.to_le_bytes();
+            st.set_prompt("Sending voice to phone...");
+            flush_pending_blocks(api, st, captured_count, flushed_idx, true);
+            let b = (captured_count as u16).to_le_bytes();
             let pkt = [b'V', b'1', b'E', st.req_id, b[0], b[1]];
-            let _ = send_packet(api, &pkt);
+            let _ = send_reliable(api, &pkt, 30);
             st.phase = Phase::Thinking;
             st.set_prompt("Transcribing voice...");
             st.set_reply("Waiting for AI response...");
@@ -139,68 +261,77 @@ mod device {
         let mut surf = ApiSurface(api);
         let mut inbox = [0u8; MSG_MAX];
 
-        let mut voice: Option<Voice> = None;
+        let mut mic: Option<DirectMic> = None;
         let mut mic_fill: usize = 0;
+        let mut captured_blocks: usize = 0;
+        let mut flushed_blocks: usize = 0;
         let mut adpcm_enc = AdpcmState::default();
         let mut speaker_opened = false;
         let mut dirty_full = true;
         let mut last_ping_ms = api.now().wrapping_sub(5000);
 
-        // Send initial presence ping to phone/PC bridge
-        let _ = send_packet(api, &[b'V', b'1', b'P', st.flags_byte()]);
+        let _ = send_reliable(api, &[b'V', b'1', b'P', st.flags_byte()], 5);
 
         loop {
             let now = api.now();
             st.tick = st.tick.wrapping_add(1);
             motor.update();
 
-            // Periodic bridge presence ping while idle & unlinked
             if st.phase == Phase::Idle
                 && st.link == crate::state::LinkMode::Waiting
                 && now.wrapping_sub(last_ping_ms) >= 3500
             {
-                let _ = send_packet(api, &[b'V', b'1', b'P', st.flags_byte()]);
+                let _ = api.send(&[b'V', b'1', b'P', st.flags_byte()]);
                 last_ping_ms = now;
             }
 
-            // Pump microphone if recording!
             if st.phase == Phase::Listening {
-                if let Some(ref mut v) = voice {
+                if let Some(ref mut m) = mic {
                     let accum = unsafe { &mut *&raw mut MIC_ACCUM };
-                    let mut peak: i32 = 0;
-                    let _ = v.pump(api, |sample| {
-                        let a = i32::from(sample).abs();
-                        if a > peak {
-                            peak = a;
-                        }
+                    let ring = unsafe { &mut *&raw mut REC_BLOCKS };
+                    let peak = m.poll(api, |sample| {
                         if mic_fill < ADPCM_SAMPLES {
                             accum[mic_fill] = sample;
                             mic_fill += 1;
                         }
                         if mic_fill == ADPCM_SAMPLES {
-                            let mut pkt = [0u8; 4 + ADPCM_BLOCK_LEN];
-                            pkt[0..3].copy_from_slice(b"V1A");
-                            pkt[3] = st.tx_seq;
-                            let written = adpcm::encode_block(&mut adpcm_enc, accum, &mut pkt[4..]);
-                            if written == ADPCM_BLOCK_LEN && send_packet(api, &pkt) {
-                                st.tx_seq = st.tx_seq.wrapping_add(1);
-                                st.sent_blocks = st.sent_blocks.saturating_add(1);
+                            if captured_blocks < MAX_BUFFERED_BLOCKS {
+                                let _ = adpcm::encode_block(
+                                    &mut adpcm_enc,
+                                    accum,
+                                    &mut ring[captured_blocks],
+                                );
+                                captured_blocks += 1;
                             }
                             mic_fill = 0;
                         }
                     });
-                    let lvl = ((peak * 100) / 22_000).clamp(5, 100) as u8;
-                    st.mic_level = ((u16::from(st.mic_level) * 2 + u16::from(lvl)) / 3) as u8;
+                    if peak > 0 {
+                        let lvl = ((peak * 100) / 22_000).clamp(8, 100) as u8;
+                        st.mic_level = ((u16::from(st.mic_level) + u16::from(lvl)) / 2) as u8;
+                    } else {
+                        st.mic_level = st.mic_level.saturating_sub(4);
+                    }
+                    // Non-blocking opportunistic BLE stream while user speaks
+                    flush_pending_blocks(api, st, captured_blocks, &mut flushed_blocks, false);
                 }
 
-                if now.wrapping_sub(st.record_start_ms) >= MAX_RECORD_MS {
+                if captured_blocks >= MAX_BUFFERED_BLOCKS
+                    || now.wrapping_sub(st.record_start_ms) >= MAX_RECORD_MS
+                {
                     motor.play(DOUBLE);
-                    stop_recording(api, st, &mut voice, true);
+                    finish_recording(
+                        api,
+                        st,
+                        &mut mic,
+                        captured_blocks,
+                        &mut flushed_blocks,
+                        true,
+                    );
                     dirty_full = true;
                 }
             }
 
-            // Check if speaker finished playing queued audio
             if speaker_opened && !st.audio_playing && api.audio_queued() <= 0 {
                 let _ = api.audio_close();
                 speaker_opened = false;
@@ -230,8 +361,8 @@ mod device {
             match e.kind {
                 BUTTON => {
                     motor.off();
-                    if voice.take().is_some() {
-                        Voice::stop(api);
+                    if mic.take().is_some() {
+                        let _ = api.mic_close();
                     }
                     if speaker_opened {
                         let _ = api.audio_close();
@@ -242,7 +373,7 @@ mod device {
                 PAUSE => {
                     motor.off();
                     if st.phase == Phase::Listening {
-                        stop_recording(api, st, &mut voice, false);
+                        finish_recording(api, st, &mut mic, captured_blocks, &mut flushed_blocks, false);
                     }
                     if speaker_opened {
                         let _ = api.audio_close();
@@ -283,14 +414,16 @@ mod device {
                                     speaker_opened = false;
                                     st.audio_playing = false;
                                 }
-                                let (v, rc) = Voice::start(api);
+                                let rc = api.mic_open();
                                 if rc < 0 {
                                     st.set_prompt("Mic unavailable");
                                     st.set_reply("Loader could not open watch microphone.");
                                     motor.play(DOUBLE);
                                 } else {
-                                    voice = Some(v);
+                                    mic = Some(DirectMic::new(api.now()));
                                     mic_fill = 0;
+                                    captured_blocks = 0;
+                                    flushed_blocks = 0;
                                     adpcm_enc = AdpcmState::default();
                                     st.req_id = st.req_id.wrapping_add(1);
                                     st.tx_seq = 0;
@@ -298,9 +431,10 @@ mod device {
                                     st.record_start_ms = api.now();
                                     st.phase = Phase::Listening;
                                     st.set_prompt("Listening... speak near wrist");
-                                    let _ = send_packet(
+                                    let _ = send_reliable(
                                         api,
                                         &[b'V', b'1', b'S', st.flags_byte(), st.req_id],
+                                        8,
                                     );
                                     motor.play(TICK);
                                 }
@@ -308,7 +442,14 @@ mod device {
                             }
                             Phase::Listening => {
                                 motor.play(DOUBLE);
-                                stop_recording(api, st, &mut voice, true);
+                                finish_recording(
+                                    api,
+                                    st,
+                                    &mut mic,
+                                    captured_blocks,
+                                    &mut flushed_blocks,
+                                    true,
+                                );
                                 dirty_full = true;
                             }
                             Phase::Thinking => {
@@ -403,7 +544,7 @@ mod tests {
         let mut enc = AdpcmState::default();
         let mut pkt = [0u8; 4 + ADPCM_BLOCK_LEN];
         pkt[0..3].copy_from_slice(b"V1A");
-        assert_eq!(pkt.len(), 127); // strictly <= 128 B MSG_MAX!
+        assert_eq!(pkt.len(), 127);
         assert_eq!(adpcm::encode_block(&mut enc, &samples, &mut pkt[4..]), ADPCM_BLOCK_LEN);
 
         let mut st = VoxState::new();
@@ -412,6 +553,7 @@ mod tests {
         for phase in [Phase::Idle, Phase::Listening, Phase::Thinking] {
             st.phase = phase;
             st.mic_level = 65;
+            st.sent_blocks = 42;
             let mut cnt = Count::default();
             render(&mut cnt, &mut st, 2400, true);
             assert!(cnt.rects < 2400, "too many rects: {}", cnt.rects);

@@ -189,8 +189,8 @@ pub fn render(s: &mut impl Surface, st: &mut VoxState, elapsed_rec_ms: u32, full
 
             let secs = elapsed_rec_ms / 1000;
             let tenths = (elapsed_rec_ms % 1000) / 100;
-            let mut rec_lbl = FmtBuf::<32>::new();
-            let _ = write!(rec_lbl, "REC {}.{}s  •  TAP SEND", secs, tenths);
+            let mut rec_lbl = FmtBuf::<40>::new();
+            let _ = write!(rec_lbl, "REC {}.{}s ({} blk) • SEND", secs, tenths, st.sent_blocks);
             font::centre(s, C, 332, rec_lbl.as_str(), Rgb(0xFF, 0x8A, 0x8A).rgb565());
         }
         Phase::Thinking => {

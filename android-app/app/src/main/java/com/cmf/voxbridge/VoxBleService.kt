@@ -57,7 +57,12 @@ class VoxBleService : Service() {
         const val ACTION_START = "com.cmf.voxbridge.START"
         const val ACTION_STOP = "com.cmf.voxbridge.STOP"
         const val ACTION_TEST_MSG = "com.cmf.voxbridge.TEST_MSG"
+        const val ACTION_UPDATE_WATCH_APP = "com.cmf.voxbridge.UPDATE_WATCH_APP"
         const val PREFS = "vox_prefs"
+        const val STUB_INFO = 0x90A0
+        const val STUB_BEGIN = 0x90A1
+        const val STUB_DATA = 0x90A2
+        const val STUB_END = 0x90A3
 
         val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         val UUID_CMD_W: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
@@ -111,6 +116,10 @@ class VoxBleService : Service() {
                 scope.launch {
                     sendWatchReplyText(1, "Test ping", "Vox Android Bridge is live and linked to your watch!", emptyList())
                 }
+                return START_STICKY
+            }
+            ACTION_UPDATE_WATCH_APP -> {
+                scope.launch { updateWatchAppFromTailscale() }
                 return START_STICKY
             }
             else -> {
@@ -426,9 +435,88 @@ class VoxBleService : Service() {
             for ((seq, blk) in ttsBlocks.withIndex()) {
                 val hdr = byteArrayOf('V'.code.toByte(), '1'.code.toByte(), 'W'.code.toByte(), (seq and 0xFF).toByte())
                 sendAppPacket(slot, hdr + blk)
-                delay(22) // Paced smoothly slightly ahead of 30 ms real-time DAC drain
+                delay(22)
             }
             sendAppPacket(slot, "V1D".toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private suspend fun updateWatchAppFromTailscale() {
+        val base = (prefs().getString("tailscale_url", "") ?: "").trim().trimEnd('/')
+        if (base.isEmpty()) {
+            BridgeBus.log("Enter your Home PC Tailscale URL first.")
+            return
+        }
+        BridgeBus.log("Downloading latest vox.wp2app from $base/download/vox.wp2app ...")
+        val pkgBytes = try {
+            val c = okhttp3.OkHttpClient()
+            val req = okhttp3.Request.Builder().url("$base/download/vox.wp2app").get().build()
+            c.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) error("HTTP ${r.code}")
+                r.body?.bytes() ?: error("Empty body")
+            }
+        } catch (e: Exception) {
+            BridgeBus.log("Failed to fetch vox.wp2app: ${e.message}")
+            return
+        }
+
+        // Find 'vox' slot (or first free slot)
+        var targetSlot = 1
+        var firstFree = -1
+        for (s in 0..15) {
+            val info = stubRequest(STUB_INFO, byteArrayOf(s.toByte()), timeoutMs = 2000) ?: continue
+            if (info.isEmpty() || info[0].toInt() != 0) continue
+            if (info.size == 1) {
+                if (firstFree < 0) firstFree = s
+            } else if (info.size >= 65) {
+                val rawName = info.copyOfRange(9, 33)
+                val nul = rawName.indexOf(0)
+                val name = String(if (nul >= 0) rawName.copyOf(nul) else rawName, Charsets.UTF_8)
+                if (name == "vox") {
+                    targetSlot = s
+                    break
+                }
+            }
+        }
+        if (targetSlot < 0 && firstFree >= 0) targetSlot = firstFree
+
+        val crc = java.util.zip.CRC32().apply { update(pkgBytes) }.value.toInt()
+        val beginPayload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+            .put(targetSlot.toByte()).putInt(pkgBytes.size).putInt(crc).array()
+
+        BridgeBus.log("Installing vox.wp2app (${pkgBytes.size} B) to Watch Slot $targetSlot (close vox on watch first!)...")
+        val bRep = stubRequest(STUB_BEGIN, beginPayload, timeoutMs = 6000)
+        if (bRep == null || bRep.isEmpty() || bRep[0].toInt() != 0) {
+            val code = bRep?.firstOrNull()?.toInt() ?: -1
+            BridgeBus.log("Watch refused install (code=$code; if 5=BUSY, press Crown on watch to exit vox first!).")
+            return
+        }
+
+        val totalChunks = (pkgBytes.size + 127) / 128
+        var offset = 0
+        var idx = 0
+        while (offset < pkgBytes.size) {
+            val end = (offset + 128).coerceAtMost(pkgBytes.size)
+            val part = pkgBytes.copyOfRange(offset, end)
+            val dPayload = ByteBuffer.allocate(4 + part.size).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(offset).put(part).array()
+            val dRep = stubRequest(STUB_DATA, dPayload, timeoutMs = 5000)
+            if (dRep == null || dRep.isEmpty() || dRep[0].toInt() != 0) {
+                BridgeBus.log("Chunk failed at offset $offset (status=${dRep?.firstOrNull()})")
+                return
+            }
+            offset = end
+            idx++
+            if (idx % 100 == 0 || idx == totalChunks) {
+                BridgeBus.log("Watch install progress: ${(offset * 100) / pkgBytes.size}% ($idx/$totalChunks)")
+            }
+        }
+
+        val eRep = stubRequest(STUB_END, byteArrayOf(0), timeoutMs = 6000)
+        if (eRep != null && eRep.isNotEmpty() && eRep[0].toInt() == 0) {
+            BridgeBus.log("SUCCESS! Updated vox.wp2app on Watch Slot $targetSlot over Phone BLE!")
+        } else {
+            BridgeBus.log("STUB_END failed: ${eRep?.firstOrNull()}")
         }
     }
 

@@ -99,6 +99,14 @@ class MainActivity : AppCompatActivity() {
         }
         (testBtn.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
         ctrlCard.addView(testBtn)
+
+        val otaAppBtn = makeButton("Update Watch vox.wp2app Over Phone BLE", "#0284C7") {
+            saveInputs()
+            val i = Intent(this, VoxBleService::class.java).setAction(VoxBleService.ACTION_UPDATE_WATCH_APP)
+            startService(i)
+        }
+        (otaAppBtn.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        ctrlCard.addView(otaAppBtn)
         col.addView(ctrlCard)
 
         // Settings Card
