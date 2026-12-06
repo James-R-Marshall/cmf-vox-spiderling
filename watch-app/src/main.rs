@@ -1,8 +1,9 @@
-//! Vox (`vox.wp2app` v2) — Push-to-Talk Wrist Voice Agent for CMF Watch Pro 2.
+//! Vox (`vox.wp2app` v4) — Push-to-Talk Wrist Voice Agent for CMF Watch Pro 2.
 //!
-//! Direct zero-warmup 16 kHz stereo/mono hardware mic reader -> 8 kHz AGC -> PSRAM-buffered
-//! 30 ms IMA ADPCM blocks (`4 KB/s`), streamed reliably over BLE Channel Key `K` to the
-//! Android companion app -> Tailscale `AI_spider_mommy` (`cmf-vox-spiderling`).
+//! - Zero-warmup 16 kHz stereo/mono `DirectMic` -> 8 kHz AGC -> 400-block (`12.0s`) shared PSRAM ring
+//! - Smooth glitch-free speaker playback: incoming `V1W` blocks buffer in PSRAM with ZERO screen redraws,
+//!   pre-buffering 45 blocks (`1.35s`) or until `V1D` before opening the hardware speaker, then keeping
+//!   the loader's 6 KiB DMA queue topped up every 12 ms.
 #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
@@ -28,21 +29,23 @@ mod device {
     cmf_wp2_app::app_icon!();
 
     const IDLE_FRAME_MS: u32 = 120;
-    const ACTIVE_FRAME_MS: u32 = 20;
-    const MAX_BUFFERED_BLOCKS: usize = 320; // ~9.6s full PSRAM ring (39.3 KB in .bss -> total pkg ~98 KB <= 128 KB)
+    const REC_FRAME_MS: u32 = 20;
+    const PLAY_PUMP_MS: u32 = 12;
+    const RING_BLOCKS: usize = 400; // 12.0s shared PSRAM ring (49.2 KB in .bss -> total pkg ~109 KB <= 128 KB)
+    const PREBUFFER_BLOCKS: usize = 45; // 1.35s jitter cushion before opening DAC (or immediate on V1D)
 
     static mut STATE: VoxState = VoxState::new();
     static mut SAVE_BUF: [u8; 2048] = [0; 2048];
     static mut RAW_MIC: [u8; 512] = [0; 512];
     static mut MIC_ACCUM: [i16; ADPCM_SAMPLES] = [0; ADPCM_SAMPLES];
-    static mut REC_BLOCKS: [[u8; ADPCM_BLOCK_LEN]; MAX_BUFFERED_BLOCKS] =
-        [[0; ADPCM_BLOCK_LEN]; MAX_BUFFERED_BLOCKS];
+    static mut AUDIO_RING: [[u8; ADPCM_BLOCK_LEN]; RING_BLOCKS] =
+        [[0; ADPCM_BLOCK_LEN]; RING_BLOCKS];
     static mut PCM_OUT: [u8; ADPCM_SAMPLES * 2] = [0; ADPCM_SAMPLES * 2];
 
     struct DirectMic {
         opened_ms: u32,
         raw_bytes: u32,
-        channels: u8, // defaults to 2 (physical Watch Pro 2 stereo DMA), switches to 1 if <44 KB/s (QEMU)
+        channels: u8,
         frame_idx: u32,
         half_pair: Option<i32>,
         env: i32,
@@ -77,12 +80,12 @@ mod device {
             if target_gain < self.gain_q8 {
                 self.gain_q8 = target_gain;
             } else {
-                self.gain_q8 = (self.gain_q8 + ((target_gain - self.gain_q8) >> 8).max(1)).min(target_gain);
+                self.gain_q8 =
+                    (self.gain_q8 + ((target_gain - self.gain_q8) >> 8).max(1)).min(target_gain);
             }
             ((sample * self.gain_q8) >> 8).clamp(-32767, 32767) as i16
         }
 
-        /// Reads all available PCM from `api.mic_read` immediately (zero warmup drop!) and emits 8 kHz samples.
         fn poll(&mut self, api: &Api, mut on_sample_8k: impl FnMut(i16)) -> i32 {
             let raw = unsafe { &mut *&raw mut RAW_MIC };
             let mut peak: i32 = 0;
@@ -128,6 +131,114 @@ mod device {
         }
     }
 
+    struct SpeakerStream {
+        write_idx: usize,
+        read_idx: usize,
+        stream_eof: bool,
+        hw_open: bool,
+    }
+
+    impl SpeakerStream {
+        const fn new() -> Self {
+            Self {
+                write_idx: 0,
+                read_idx: 0,
+                stream_eof: false,
+                hw_open: false,
+            }
+        }
+
+        fn reset(&mut self, api: &Api) {
+            if self.hw_open {
+                let _ = api.audio_close();
+                self.hw_open = false;
+            }
+            self.write_idx = 0;
+            self.read_idx = 0;
+            self.stream_eof = false;
+        }
+
+        fn pending_blocks(&self) -> usize {
+            self.write_idx.saturating_sub(self.read_idx)
+        }
+
+        fn push_block(&mut self, blk: &[u8]) {
+            if blk.len() < ADPCM_BLOCK_LEN {
+                return;
+            }
+            // Keep ring bounded (drop oldest only if >12s overflows)
+            if self.pending_blocks() >= RING_BLOCKS {
+                self.read_idx = self.write_idx + 1 - RING_BLOCKS;
+            }
+            let ring = unsafe { &mut *&raw mut AUDIO_RING };
+            ring[self.write_idx % RING_BLOCKS].copy_from_slice(&blk[..ADPCM_BLOCK_LEN]);
+            self.write_idx += 1;
+        }
+
+        /// Feeds decoded PCM from PSRAM ring into loader's 6 KiB hardware speaker queue.
+        /// Returns `true` if `st.audio_playing` state changed (so UI updates once at start and once at end!).
+        fn pump(&mut self, api: &Api, st: &mut VoxState) -> bool {
+            let avail = self.pending_blocks();
+            if !self.hw_open {
+                if avail == 0 {
+                    return false;
+                }
+                // Wait until we have a comfortable prebuffer OR all blocks of a short clip arrived!
+                if avail < PREBUFFER_BLOCKS && !self.stream_eof {
+                    return false;
+                }
+                if api.audio_open(8) != 0 {
+                    self.write_idx = 0;
+                    self.read_idx = 0;
+                    self.stream_eof = false;
+                    return false;
+                }
+                let _ = api.audio_volume(100);
+                self.hw_open = true;
+                st.audio_playing = true;
+                // Fill initial ~2.8 KiB into loader queue right away
+                self.feed_hw(api, st.volume_pct);
+                return true;
+            }
+
+            self.feed_hw(api, st.volume_pct);
+
+            if self.pending_blocks() == 0 && self.stream_eof && api.audio_queued() <= 0 {
+                let _ = api.audio_close();
+                self.hw_open = false;
+                self.write_idx = 0;
+                self.read_idx = 0;
+                self.stream_eof = false;
+                st.audio_playing = false;
+                return true;
+            }
+            false
+        }
+
+        fn feed_hw(&mut self, api: &Api, vol_pct: u8) {
+            let ring = unsafe { &*&raw const AUDIO_RING };
+            let pcm_out = unsafe { &mut *&raw mut PCM_OUT };
+            while self.read_idx < self.write_idx {
+                let queued = api.audio_queued();
+                if queued < 0 || queued > 4800 {
+                    // Loader's 6144 B queue has >300 ms buffered; wait for next tick
+                    break;
+                }
+                let bytes = adpcm::decode_block(&ring[self.read_idx % RING_BLOCKS], pcm_out);
+                if bytes == 0 {
+                    self.read_idx += 1;
+                    continue;
+                }
+                scale_pcm_in_place(&mut pcm_out[..bytes], vol_pct);
+                let taken = api.audio_write(&pcm_out[..bytes]);
+                if taken <= 0 {
+                    break;
+                }
+                self.read_idx += 1;
+            }
+        }
+    }
+
     struct ApiSurface<'a>(&'a Api);
 
     impl Surface for ApiSurface<'_> {
@@ -167,7 +278,7 @@ mod device {
         rc == 0
     }
 
-    fn flush_pending_blocks(
+    fn flush_pending_mic_blocks(
         api: &Api,
         st: &mut VoxState,
         captured_count: usize,
@@ -175,7 +286,7 @@ mod device {
         max_burst: usize,
         blocking: bool,
     ) {
-        let ring = unsafe { &*&raw const REC_BLOCKS };
+        let ring = unsafe { &*&raw const AUDIO_RING };
         let mut sent_now = 0usize;
         while *flushed_idx < captured_count && sent_now < max_burst {
             let mut pkt = [0u8; 4 + ADPCM_BLOCK_LEN];
@@ -188,7 +299,6 @@ mod device {
                 *flushed_idx += 1;
                 sent_now += 1;
                 if blocking && sent_now % 2 == 0 {
-                    // Pace BLE ATT notifications (~16 ms per 2 blocks) so Zephyr TX buffers never drop frames!
                     let _ = api.event(16);
                 }
             } else if rc == -11 && blocking {
@@ -234,7 +344,7 @@ mod device {
         st.mic_level = 0;
         if send_end {
             st.set_prompt("Sending voice to phone...");
-            flush_pending_blocks(api, st, captured_count, flushed_idx, MAX_BUFFERED_BLOCKS, true);
+            flush_pending_mic_blocks(api, st, captured_count, flushed_idx, RING_BLOCKS, true);
             let _ = api.event(20);
             let b = (captured_count as u16).to_le_bytes();
             let pkt = [b'V', b'1', b'E', st.req_id, b[0], b[1]];
@@ -275,12 +385,13 @@ mod device {
         let mut inbox = [0u8; MSG_MAX];
 
         let mut mic: Option<DirectMic> = None;
+        let mut spk = SpeakerStream::new();
         let mut mic_fill: usize = 0;
         let mut captured_blocks: usize = 0;
         let mut flushed_blocks: usize = 0;
         let mut adpcm_enc = AdpcmState::default();
-        let mut speaker_opened = false;
         let mut dirty_full = true;
+        let mut dirty_orb = true;
         let mut last_ping_ms = api.now().wrapping_sub(5000);
 
         let _ = send_reliable(api, &[b'V', b'1', b'P', st.flags_byte()], 5);
@@ -301,14 +412,14 @@ mod device {
             if st.phase == Phase::Listening {
                 if let Some(ref mut m) = mic {
                     let accum = unsafe { &mut *&raw mut MIC_ACCUM };
-                    let ring = unsafe { &mut *&raw mut REC_BLOCKS };
+                    let ring = unsafe { &mut *&raw mut AUDIO_RING };
                     let peak = m.poll(api, |sample| {
                         if mic_fill < ADPCM_SAMPLES {
                             accum[mic_fill] = sample;
                             mic_fill += 1;
                         }
                         if mic_fill == ADPCM_SAMPLES {
-                            if captured_blocks < MAX_BUFFERED_BLOCKS {
+                            if captured_blocks < RING_BLOCKS {
                                 let _ = adpcm::encode_block(
                                     &mut adpcm_enc,
                                     accum,
@@ -321,17 +432,18 @@ mod device {
                     });
                     if peak < 0 {
                         st.set_prompt("Watch mic busy (close phone call)");
+                        dirty_full = true;
                     } else if peak > 0 {
                         let lvl = ((peak * 100) / 22_000).clamp(8, 100) as u8;
                         st.mic_level = ((u16::from(st.mic_level) + u16::from(lvl)) / 2) as u8;
                     } else {
                         st.mic_level = st.mic_level.saturating_sub(4);
                     }
-                    // Paced opportunistic BLE stream (at most 2 blocks per 20ms tick = 100 blk/s max, zero ATT overflow)
-                    flush_pending_blocks(api, st, captured_blocks, &mut flushed_blocks, 2, false);
+                    flush_pending_mic_blocks(api, st, captured_blocks, &mut flushed_blocks, 2, false);
+                    dirty_orb = true;
                 }
 
-                if captured_blocks >= MAX_BUFFERED_BLOCKS
+                if captured_blocks >= RING_BLOCKS
                     || now.wrapping_sub(st.record_start_ms) >= MAX_RECORD_MS
                 {
                     motor.play(DOUBLE);
@@ -345,27 +457,36 @@ mod device {
                     );
                     dirty_full = true;
                 }
-            }
-
-            if speaker_opened && !st.audio_playing && api.audio_queued() <= 0 {
-                let _ = api.audio_close();
-                speaker_opened = false;
-                dirty_full = true;
-            }
-
-            let elapsed_rec = if st.phase == Phase::Listening {
-                now.wrapping_sub(st.record_start_ms)
             } else {
-                0
-            };
-            render(&mut surf, st, elapsed_rec, dirty_full);
-            dirty_full = false;
-            api.show();
+                // Feed hardware speaker smoothly from PSRAM prebuffer without touching screen pixels!
+                if spk.pump(api, st) {
+                    dirty_orb = true;
+                }
+                if st.phase == Phase::Thinking {
+                    dirty_orb = true;
+                }
+            }
 
-            let base_wait = if st.phase == Phase::Idle && !st.audio_playing {
+            // Only touch the framebuffer & LVGL when UI actually changed (never per audio packet!)
+            if dirty_full || dirty_orb {
+                let elapsed_rec = if st.phase == Phase::Listening {
+                    now.wrapping_sub(st.record_start_ms)
+                } else {
+                    0
+                };
+                render(&mut surf, st, elapsed_rec, dirty_full);
+                dirty_full = false;
+                dirty_orb = false;
+                api.show();
+            }
+
+            let spk_active = spk.hw_open || spk.pending_blocks() > 0;
+            let base_wait = if spk_active {
+                PLAY_PUMP_MS
+            } else if st.phase != Phase::Idle {
+                REC_FRAME_MS
+            } else {
                 IDLE_FRAME_MS
-            } else {
-                ACTIVE_FRAME_MS
             };
             let wait = motor.wait().map_or(base_wait, |mw| mw.min(base_wait)).max(1);
 
@@ -379,9 +500,7 @@ mod device {
                     if mic.take().is_some() {
                         let _ = api.mic_close();
                     }
-                    if speaker_opened {
-                        let _ = api.audio_close();
-                    }
+                    spk.reset(api);
                     save_state(api, st);
                     return 0;
                 }
@@ -390,11 +509,8 @@ mod device {
                     if st.phase == Phase::Listening {
                         finish_recording(api, st, &mut mic, captured_blocks, &mut flushed_blocks, false);
                     }
-                    if speaker_opened {
-                        let _ = api.audio_close();
-                        speaker_opened = false;
-                        st.audio_playing = false;
-                    }
+                    spk.reset(api);
+                    st.audio_playing = false;
                     save_state(api, st);
                     if !wait_paused(api) {
                         return 0;
@@ -413,9 +529,8 @@ mod device {
                     match hit_test(i32::from(e.x), i32::from(e.y)) {
                         Hit::SpeakerToggle => {
                             st.speaker_on = !st.speaker_on;
-                            if !st.speaker_on && speaker_opened {
-                                let _ = api.audio_close();
-                                speaker_opened = false;
+                            if !st.speaker_on {
+                                spk.reset(api);
                                 st.audio_playing = false;
                             }
                             motor.play(TICK);
@@ -424,11 +539,8 @@ mod device {
                         }
                         Hit::MainOrb => match st.phase {
                             Phase::Idle => {
-                                if speaker_opened {
-                                    let _ = api.audio_close();
-                                    speaker_opened = false;
-                                    st.audio_playing = false;
-                                }
+                                spk.reset(api);
+                                st.audio_playing = false;
                                 let rc = api.mic_open();
                                 if rc < 0 {
                                     st.set_prompt("Mic unavailable");
@@ -479,34 +591,34 @@ mod device {
                 }
                 MESSAGE => {
                     while let Some(pkt) = api.recv(&mut inbox) {
+                        if pkt.len() >= 3 && &pkt[0..3] == b"V1W" {
+                            // Fast-path: buffer speaker ADPCM block in PSRAM with ZERO screen redraw!
+                            if pkt.len() >= 4 + ADPCM_BLOCK_LEN && st.speaker_on {
+                                if spk.write_idx == 0 && spk.read_idx == 0 {
+                                    spk.stream_eof = false;
+                                }
+                                spk.push_block(&pkt[4..]);
+                            }
+                            continue;
+                        }
+                        if pkt.len() >= 3 && &pkt[0..3] == b"V1D" {
+                            spk.stream_eof = true;
+                            if spk.pump(api, st) {
+                                dirty_orb = true;
+                            }
+                            continue;
+                        }
+
                         let was_q = pkt.len() >= 3 && &pkt[0..3] == b"V1Q";
-                        let (done_txt, audio_blk) = st.on_host_packet(pkt);
                         if was_q {
+                            spk.reset(api);
+                            st.audio_playing = false;
                             motor.play(TICK);
                         }
+                        let (done_txt, _) = st.on_host_packet(pkt);
                         if done_txt {
                             motor.play(DONE);
                             save_state(api, st);
-                        }
-                        if let Some(blk) = audio_blk {
-                            let pcm_out = unsafe { &mut *&raw mut PCM_OUT };
-                            let bytes = adpcm::decode_block(blk, pcm_out);
-                            if bytes > 0 {
-                                if !speaker_opened && api.audio_open(8) == 0 {
-                                    let _ = api.audio_volume(100);
-                                    speaker_opened = true;
-                                }
-                                if speaker_opened {
-                                    st.audio_playing = true;
-                                    scale_pcm_in_place(&mut pcm_out[..bytes], st.volume_pct);
-                                    for _ in 0..8 {
-                                        if api.audio_write(&pcm_out[..bytes]) > 0 {
-                                            break;
-                                        }
-                                        let _ = api.event(8);
-                                    }
-                                }
-                            }
                         }
                         dirty_full = true;
                     }

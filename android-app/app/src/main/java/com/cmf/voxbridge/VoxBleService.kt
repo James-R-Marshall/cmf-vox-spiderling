@@ -86,6 +86,8 @@ class VoxBleService : Service() {
 
     private val sendMutex = Mutex()
     private val rxQueue = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
+    private val sendAckChannel = Channel<Int>(Channel.UNLIMITED)
+    @Volatile private var writeDoneDef: CompletableDeferred<Int>? = null
     @Volatile private var recordingOnWatch = false
     private var pendingAckC2: Int = 0
     private var pendingAckDef: CompletableDeferred<ByteArray>? = null
@@ -254,6 +256,10 @@ class VoxBleService : Service() {
             subscribeNext(g)
         }
 
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            writeDoneDef?.complete(status)
+        }
+
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             val bytes = characteristic.value ?: return
@@ -362,6 +368,11 @@ class VoxBleService : Service() {
             } else if (f.c2 == pendingAckC2) {
                 val plain = CmfCrypto.decryptOrNull(key, f.body) ?: continue
                 pendingAckDef?.complete(plain)
+            } else if (f.c2 == (CmfCrypto.STUB_SEND or 0xA000)) {
+                val plain = CmfCrypto.decryptOrNull(key, f.body) ?: continue
+                if (plain.isNotEmpty()) {
+                    sendAckChannel.trySend(plain[0].toInt() and 0xFF)
+                }
             }
         }
     }
@@ -382,6 +393,7 @@ class VoxBleService : Service() {
             }
             'S' -> {
                 recordingOnWatch = true
+                gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 synchronized(rxBlocks) {
                     rxBlocks.clear()
                     rxSpeakFlag = msg.size >= 4 && (msg[3].toInt() and 1) != 0
@@ -451,15 +463,78 @@ class VoxBleService : Service() {
             delay(18)
         }
 
-        // 4. Stream optional 8 kHz IMA ADPCM speaker blocks ('V1W' + seq + 123B)
+        // 4. Stream optional 8 kHz IMA ADPCM speaker blocks ('V1W' + seq + 123B) via 3-in-flight BLE pipe!
         if (ttsBlocks.isNotEmpty()) {
-            BridgeBus.log("Streaming ${ttsBlocks.size} speaker blocks to watch...")
-            for ((seq, blk) in ttsBlocks.withIndex()) {
-                val hdr = byteArrayOf('V'.code.toByte(), '1'.code.toByte(), 'W'.code.toByte(), (seq and 0xFF).toByte())
-                sendAppPacket(slot, hdr + blk)
-                delay(22)
+            streamSpeakerBlocks(slot, ttsBlocks)
+        } else {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+        }
+    }
+
+    private suspend fun streamSpeakerBlocks(slot: Int, ttsBlocks: List<ByteArray>) {
+        val t0 = System.currentTimeMillis()
+        gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        BridgeBus.log("Streaming ${ttsBlocks.size} speaker blocks (${String.format(Locale.US, "%.1fs", ttsBlocks.size * 0.03f)}) via 3x BLE pipe...")
+        try {
+            sendMutex.withLock {
+                val g = gatt ?: return
+                val ch = cmdWriteChar ?: return
+                val key = channelKey ?: return
+
+                // Drain any stale send ACKs
+                while (sendAckChannel.tryReceive().isSuccess) {}
+
+                var i = 0
+                var quiet = 0
+                while (i < ttsBlocks.size) {
+                    val win = if (quiet > 0) 1 else 3
+                    val end = (i + win).coerceAtMost(ttsBlocks.size)
+                    val batchCount = end - i
+
+                    for (k in i until end) {
+                        val blk = ttsBlocks[k]
+                        val payload = ByteArray(1 + 4 + blk.size)
+                        payload[0] = (slot and 0xFF).toByte()
+                        payload[1] = 'V'.code.toByte()
+                        payload[2] = '1'.code.toByte()
+                        payload[3] = 'W'.code.toByte()
+                        payload[4] = (k and 0xFF).toByte()
+                        System.arraycopy(blk, 0, payload, 5, blk.size)
+
+                        val raw = CmfCrypto.buildFrame(CmfCrypto.SYSTEM, CmfCrypto.STUB_SEND, payload, key)
+                        val wDef = CompletableDeferred<Int>()
+                        writeDoneDef = wDef
+                        writeRaw(g, ch, raw)
+                        withTimeoutOrNull(400) { wDef.await() }
+                        writeDoneDef = null
+                    }
+
+                    val statuses = mutableListOf<Int>()
+                    withTimeoutOrNull(2000) {
+                        while (statuses.size < batchCount) {
+                            statuses.add(sendAckChannel.receive())
+                        }
+                    }
+
+                    val okCount = statuses.takeWhile { it == 0 }.size
+                    i += okCount
+                    quiet = (quiet - okCount).coerceAtLeast(0)
+
+                    if (okCount < batchCount) {
+                        val bad = statuses.getOrNull(okCount) ?: -1
+                        if (bad == 7) break // NO_APP (user exited vox)
+                        quiet = 16
+                        while (sendAckChannel.tryReceive().isSuccess) {}
+                        delay(25)
+                    }
+                }
             }
             sendAppPacket(slot, "V1D".toByteArray(Charsets.UTF_8))
+            val dt = (System.currentTimeMillis() - t0) / 1000.0
+            val audioS = ttsBlocks.size * 0.03
+            BridgeBus.log("Speaker stream done in ${String.format(Locale.US, "%.1fs (%.2fx real-time)", dt, audioS / dt.coerceAtLeast(0.05))}.")
+        } finally {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
         }
     }
 
@@ -506,6 +581,7 @@ class VoxBleService : Service() {
         val beginPayload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
             .put(targetSlot.toByte()).putInt(pkgBytes.size).putInt(crc).array()
 
+        gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
         BridgeBus.log("Installing vox.wp2app (${pkgBytes.size} B) to Watch Slot $targetSlot (close vox on watch first!)...")
         val bRep = stubRequest(STUB_BEGIN, beginPayload, timeoutMs = 6000)
         if (bRep == null || bRep.isEmpty() || bRep[0].toInt() != 0) {

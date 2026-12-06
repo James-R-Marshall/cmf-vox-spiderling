@@ -29,7 +29,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "for more detail). Plain text only, no markdown tables or code fences."
 )
 
-app = FastAPI(title="CMF Watch Vox Spiderling", version="0.1.2")
+app = FastAPI(title="CMF Watch Vox Spiderling", version="0.1.3")
 
 
 class VoxRequest(BaseModel):
