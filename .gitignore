@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+watch-app/target/
+*.apk
+*.wp2app
+*secret*
+authkey*
+*.log

@@ -1,0 +1,13 @@
+[package]
+name = "vox"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vox"
+path = "src/main.rs"
+
+[dependencies]
+cmf-wp2-app = { path = "../../cmf-wp2-app" }
+cmf-wp2-ui = { path = "../../cmf-wp2-ui" }

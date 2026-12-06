@@ -1,0 +1,49 @@
+{
+  "id": "cmf-vox-spiderling",
+  "name": "CMF Watch Vox Bridge",
+  "version": "0.1.0",
+  "description": "Push-to-Talk wrist voice agent & Tailscale relay for CMF Watch Pro 2 + Android companion, powered by the AI_spider_mommy host AI & speech spine.",
+  "author": "James-R-Marshall",
+  "repo": "James-R-Marshall/cmf-vox-spiderling",
+  "tags": ["wearable", "voice", "cmf-watch-pro-2", "android", "tailscale"],
+  "runtime": "python",
+  "python_version": "3.12",
+  "requirements": [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.8.0"
+  ],
+  "entrypoint": [
+    "{python}",
+    "-m",
+    "uvicorn",
+    "service.app:app",
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "{port}"
+  ],
+  "default_port": 8795,
+  "health_path": "/health",
+  "ui_path": "/",
+  "auto_start": true,
+  "capabilities_used": [
+    "ai.chat",
+    "speech.transcribe",
+    "speech.synthesize",
+    "kv.cmf_watch",
+    "events.publish"
+  ],
+  "bundle_asset": "cmf-vox-spiderling-bundle.zip",
+  "companion_assets": [
+    {
+      "asset": "VoxBridge.apk",
+      "label": "Android Companion APK (BLE Key K + Tailscale)"
+    },
+    {
+      "asset": "vox.wp2app",
+      "label": "CMF Watch Pro 2 Native App (.wp2app)"
+    }
+  ]
+}
