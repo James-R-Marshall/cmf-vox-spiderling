@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
@@ -84,6 +85,8 @@ class VoxBleService : Service() {
     private var activeSlot: Int = 2 // Updated automatically from incoming 0xB0A6 events or PING
 
     private val sendMutex = Mutex()
+    private val rxQueue = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
+    @Volatile private var recordingOnWatch = false
     private var pendingAckC2: Int = 0
     private var pendingAckDef: CompletableDeferred<ByteArray>? = null
     private var shellBuf = StringBuilder()
@@ -100,6 +103,12 @@ class VoxBleService : Service() {
         super.onCreate()
         router = AiRouter(this)
         createNotificationChannel()
+        scope.launch {
+            for ((slot, msg) in rxQueue) {
+                runCatching { onWatchAppMessage(slot, msg) }
+                    .onFailure { BridgeBus.log("Handler error: ${it.message}") }
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -317,8 +326,8 @@ class VoxBleService : Service() {
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
             while (isActive) {
-                delay(15_000)
-                val rep = stubRequest(CmfCrypto.STUB_PING, byteArrayOf(0), timeoutMs = 2500)
+                delay(if (recordingOnWatch) 220L else 12_000L)
+                val rep = stubRequest(CmfCrypto.STUB_PING, byteArrayOf(0), timeoutMs = 2000)
                 if (rep != null && rep.size >= 2) {
                     val rs = rep[1].toInt() and 0xFF
                     if (rs != 0xFF) activeSlot = rs
@@ -349,7 +358,7 @@ class VoxBleService : Service() {
                 val fromSlot = plain[1].toInt() and 0xFF
                 activeSlot = fromSlot
                 val appMsg = plain.copyOfRange(2, plain.size)
-                scope.launch { onWatchAppMessage(fromSlot, appMsg) }
+                rxQueue.trySend(fromSlot to appMsg)
             } else if (f.c2 == pendingAckC2) {
                 val plain = CmfCrypto.decryptOrNull(key, f.body) ?: continue
                 pendingAckDef?.complete(plain)
@@ -372,6 +381,7 @@ class VoxBleService : Service() {
                 BridgeBus.log("Watch vox opened (slot $slot) -> reported link mode ${if (mode == 1) "Tailscale PC" else "Phone AI"}")
             }
             'S' -> {
+                recordingOnWatch = true
                 synchronized(rxBlocks) {
                     rxBlocks.clear()
                     rxSpeakFlag = msg.size >= 4 && (msg[3].toInt() and 1) != 0
@@ -385,10 +395,22 @@ class VoxBleService : Service() {
                 }
             }
             'E' -> {
+                val expected = if (msg.size >= 6) {
+                    (msg[4].toInt() and 0xFF) or ((msg[5].toInt() and 0xFF) shl 8)
+                } else 0
+                if (expected > 0) {
+                    // Drain any trailing BLE packets still in the OS notification queue
+                    repeat(6) {
+                        if (synchronized(rxBlocks) { rxBlocks.size } >= expected) return@repeat
+                        stubRequest(CmfCrypto.STUB_PING, byteArrayOf(0), timeoutMs = 400)
+                        delay(40)
+                    }
+                }
+                recordingOnWatch = false
                 val captured = synchronized(rxBlocks) { rxBlocks.toList().also { rxBlocks.clear() } }
                 val wantSpeak = rxSpeakFlag
                 val secs = String.format(Locale.US, "%.1f", captured.size * 0.03f)
-                BridgeBus.log("Watch sent ${captured.size} ADPCM blocks (${secs}s). Querying AI...")
+                BridgeBus.log("Watch sent ${captured.size}/$expected ADPCM blocks (${secs}s). Querying AI...")
 
                 val res = router.processVoiceTurn(
                     adpcmBlocks = captured,

@@ -88,7 +88,10 @@ mod device {
             let mut peak: i32 = 0;
             loop {
                 let n = api.mic_read(raw);
-                if n <= 0 {
+                if n < 0 {
+                    return n;
+                }
+                if n == 0 {
                     break;
                 }
                 self.raw_bytes = self.raw_bytes.wrapping_add(n as u32);
@@ -169,10 +172,12 @@ mod device {
         st: &mut VoxState,
         captured_count: usize,
         flushed_idx: &mut usize,
+        max_burst: usize,
         blocking: bool,
     ) {
         let ring = unsafe { &*&raw const REC_BLOCKS };
-        while *flushed_idx < captured_count {
+        let mut sent_now = 0usize;
+        while *flushed_idx < captured_count && sent_now < max_burst {
             let mut pkt = [0u8; 4 + ADPCM_BLOCK_LEN];
             pkt[0..3].copy_from_slice(b"V1A");
             pkt[3] = (*flushed_idx & 0xFF) as u8;
@@ -181,11 +186,18 @@ mod device {
             let rc = api.send(&pkt);
             if rc == 0 {
                 *flushed_idx += 1;
+                sent_now += 1;
+                if blocking && sent_now % 2 == 0 {
+                    // Pace BLE ATT notifications (~16 ms per 2 blocks) so Zephyr TX buffers never drop frames!
+                    let _ = api.event(16);
+                }
             } else if rc == -11 && blocking {
+                let _ = api.event(16);
                 if !send_reliable(api, &pkt, 40) {
                     break;
                 }
                 *flushed_idx += 1;
+                sent_now += 1;
             } else {
                 break;
             }
@@ -222,7 +234,8 @@ mod device {
         st.mic_level = 0;
         if send_end {
             st.set_prompt("Sending voice to phone...");
-            flush_pending_blocks(api, st, captured_count, flushed_idx, true);
+            flush_pending_blocks(api, st, captured_count, flushed_idx, MAX_BUFFERED_BLOCKS, true);
+            let _ = api.event(20);
             let b = (captured_count as u16).to_le_bytes();
             let pkt = [b'V', b'1', b'E', st.req_id, b[0], b[1]];
             let _ = send_reliable(api, &pkt, 30);
@@ -306,14 +319,16 @@ mod device {
                             mic_fill = 0;
                         }
                     });
-                    if peak > 0 {
+                    if peak < 0 {
+                        st.set_prompt("Watch mic busy (close phone call)");
+                    } else if peak > 0 {
                         let lvl = ((peak * 100) / 22_000).clamp(8, 100) as u8;
                         st.mic_level = ((u16::from(st.mic_level) + u16::from(lvl)) / 2) as u8;
                     } else {
                         st.mic_level = st.mic_level.saturating_sub(4);
                     }
-                    // Non-blocking opportunistic BLE stream while user speaks
-                    flush_pending_blocks(api, st, captured_blocks, &mut flushed_blocks, false);
+                    // Paced opportunistic BLE stream (at most 2 blocks per 20ms tick = 100 blk/s max, zero ATT overflow)
+                    flush_pending_blocks(api, st, captured_blocks, &mut flushed_blocks, 2, false);
                 }
 
                 if captured_blocks >= MAX_BUFFERED_BLOCKS

@@ -1,7 +1,7 @@
 {
   "id": "cmf-vox-spiderling",
   "name": "CMF Watch Vox Bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Push-to-Talk wrist voice agent & Tailscale relay for CMF Watch Pro 2 + Android companion, powered by the AI_spider_mommy host AI & speech spine.",
   "author": "James-R-Marshall",
   "repo": "James-R-Marshall/cmf-vox-spiderling",

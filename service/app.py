@@ -29,7 +29,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "for more detail). Plain text only, no markdown tables or code fences."
 )
 
-app = FastAPI(title="CMF Watch Vox Spiderling", version="0.1.1")
+app = FastAPI(title="CMF Watch Vox Spiderling", version="0.1.2")
 
 
 class VoxRequest(BaseModel):
@@ -105,6 +105,7 @@ async def bootstrap() -> dict[str, Any]:
 @app.post("/v1/vox")
 async def handle_vox(req: VoxRequest) -> dict[str, Any]:
     t0 = time.monotonic()
+    print(f"[vox] POST /v1/vox: adpcm_blocks={len(req.adpcm_b64)}, text={req.text!r}, speak={req.speak}", flush=True)
 
     # 1. Delegate Speech-to-Text to AI_spider_mommy Spine
     transcript = (req.text or "").strip()
@@ -117,9 +118,15 @@ async def handle_vox(req: VoxRequest) -> dict[str, Any]:
         transcript = (stt.get("text") or "").strip()
 
     if not transcript:
+        msg = (
+            "Watch sent 0 audio blocks — update vox.wp2app to v3 via the blue button in VoxBridge!"
+            if not req.adpcm_b64 and not req.text
+            else "I didn't catch any speech. Speak clearly near the watch and try again."
+        )
+        print(f"[vox] empty transcript (blocks={len(req.adpcm_b64)}) -> {msg}", flush=True)
         return {
-            "transcript": "(no speech heard)",
-            "reply": "I didn't catch any speech. Hold the watch closer and try again.",
+            "transcript": "(no audio received)" if not req.adpcm_b64 and not req.text else "(no speech heard)",
+            "reply": msg,
             "provider": "spider_mommy",
             "tts_adpcm_b64": [],
             "latency_ms": int((time.monotonic() - t0) * 1000),
